@@ -80,14 +80,18 @@ covers the other protocols, the clients' options, keys and measurements.
 ## Versions
 
 * **v1.0.0**: the code at the time of the paper
-  ([Zenodo](https://doi.org/10.5281/zenodo.17190336)).
+  ([Zenodo](https://doi.org/10.5281/zenodo.17190337)).
 * **v2.0.0**: protected format v2 (encrypt-then-MAC, anti-replay, payloads of
   any length), key rotation without loss, on-demand tunnels, the P4Runtime
   controller, DNP3 and EtherNet/IP in the testbed. See
-  [WIRE_FORMAT §8](docs/WIRE_FORMAT.md#8-changes-from-previous-versions).
+  [WIRE_FORMAT §8](docs/WIRE_FORMAT.md#8-changes-from-previous-versions)
+  ([Zenodo](https://doi.org/10.5281/zenodo.23598518)).
 * **v2.1.0**: web GUI of the P4Runtime controller
   ([controller/README.md](controller/README.md#web-gui)), in the image
-  `loriringhio97/p4ics-controller:v2.1.0`. Same wire format as v2.0.0.
+  `loriringhio97/p4ics-controller:v2.1.0`. Same wire format as v2.0.0
+  ([Zenodo](https://doi.org/10.5281/zenodo.23762356)).
+
+The DOI badge at the top always points to the latest version.
 
 ## Citation
 
