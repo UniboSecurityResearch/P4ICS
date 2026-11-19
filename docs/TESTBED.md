@@ -208,7 +208,7 @@ on the host at `http://localhost:8080`. See
 
 | Image | Dockerfile | Content |
 |---|---|---|
-| `loriringhio97/p4` | — | bmv2 1.15.0 and p4c 1.2.5.11 |
+| `loriringhio97/p4` | `Dockerfile/p4.Dockerfile` | `kathara/p4` (bmv2 1.15.0, p4c 1.2.5.11) with the libraries to compile the C++ externs at start-up, and p4-utils |
 | `loriringhio97/modbus` | `Dockerfile/modbus.Dockerfile` | pymodbus clients and servers of `testbed/modbusclient`, `testbed/modbusserver` |
 | `loriringhio97/dnp3` | `Dockerfile/dnp3.Dockerfile` | `dnp3_client`, `dnp3_server` from `protocols/dnp3` |
 | `loriringhio97/enip` | `Dockerfile/enip.Dockerfile` | cpppo client and server from `protocols/Ethernet-IP` |
@@ -217,5 +217,9 @@ on the host at `http://localhost:8080`. See
 
 Build an image locally from the repository root, for example
 `docker build -f Dockerfile/dnp3.Dockerfile -t loriringhio97/dnp3 .`.
-`Dockerfile/publish.sh <tag>` builds the DNP3, EtherNet/IP, Modbus and
-controller images for amd64 and arm64 and pushes them to Docker Hub.
+`Dockerfile/publish.sh <tag>` builds all of them for amd64 and arm64 and
+pushes them to Docker Hub. It leaves `loriringhio97/p4:latest` and
+`loriringhio97/modbus:latest` as they are: the testbed was validated with
+them (digests in `testbed/lab.conf`; the CI pins the p4 one). A rebuild of
+`loriringhio97/p4` has the same base image, p4-utils and Python packages,
+but may get newer Debian point releases (security fixes).

@@ -2,11 +2,12 @@
 # Build the images of this repository for linux/amd64 and linux/arm64 and
 # push them to Docker Hub (docker login first):
 #
-#   Dockerfile/publish.sh v2.0.0              # dnp3, enip, modbus, p4ics-controller
-#   Dockerfile/publish.sh v2.0.0 dnp3 enip    # some of them
+#   Dockerfile/publish.sh v2.1.0              # all of them (list below)
+#   Dockerfile/publish.sh v2.1.0 dnp3 enip    # some of them
 #
-# Each image gets <tag>; dnp3, enip and p4ics-controller also get latest.
-# loriringhio97/modbus:latest is left as published: it is the image the
+# Each image gets <tag>; dnp3, enip, mqtt-client, mqtt-broker and
+# p4ics-controller also get latest. loriringhio97/p4:latest and
+# loriringhio97/modbus:latest are left as published: they are the images the
 # testbed was validated with (testbed/lab.conf).
 #
 # Needs QEMU for the arm64 half (docker run --privileged --rm tonistiigi/binfmt
@@ -17,13 +18,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ $# -ge 1 ] || { echo "usage: $0 TAG [IMAGE...]" >&2; exit 2; }
 tag=$1
 shift
-[ $# -gt 0 ] || set -- dnp3 enip modbus p4ics-controller
+[ $# -gt 0 ] || set -- p4 dnp3 enip modbus mqtt-client mqtt-broker p4ics-controller
 
 for image; do
     case $image in
-        dnp3|enip)        file=$image     latest=1 ;;
-        p4ics-controller) file=controller latest=1 ;;
-        modbus)           file=modbus     latest=0 ;;
+        p4|modbus)                         file=$image     latest=0 ;;
+        dnp3|enip|mqtt-client|mqtt-broker) file=$image     latest=1 ;;
+        p4ics-controller)                  file=controller latest=1 ;;
         *) echo "unknown image $image" >&2; exit 2 ;;
     esac
     tags=(-t "loriringhio97/$image:$tag")
