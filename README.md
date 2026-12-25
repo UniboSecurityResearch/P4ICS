@@ -90,6 +90,10 @@ covers the other protocols, the clients' options, keys and measurements.
   ([controller/README.md](controller/README.md#web-gui)), in the image
   `loriringhio97/p4ics-controller:v2.1.0`. Same wire format as v2.0.0
   ([Zenodo](https://doi.org/10.5281/zenodo.23762356)).
+* **v2.2.0**: security fix. In earlier versions, commands could get past the
+  switches without the key
+  ([details](docs/WIRE_FORMAT.md#8-changes-from-previous-versions)). Update
+  all the switches of a deployment together.
 
 The DOI badge at the top always points to the latest version.
 

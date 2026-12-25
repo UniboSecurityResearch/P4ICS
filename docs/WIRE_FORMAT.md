@@ -208,7 +208,7 @@ and TCP retransmits the dropped segment.
 | key in a register, SPI in a register, `ics_sec` exact on the port | two key phases and the SA in tables (P4Runtime-writable), `ics_sec` ternary on port and addresses, on-demand tunnels |
 | IHL 14, 36 option bytes, checksum over 20 bytes | IHL 13, 32 option bytes, RFC 791 checksum |
 
-**Fixes after v2.1.0.** Until v2.1.0 an attacker on the tunnel, without the
+**Fixed in v2.2.0.** Until v2.1.0 an attacker on the tunnel, without the
 key, could have a command executed in three ways: cutting it into segments no
 longer than the protocol header, or into IPv4 fragments, both forwarded
 unchecked; or sending it to the switch of the other side, which protected it.
