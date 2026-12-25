@@ -144,7 +144,7 @@ def main():
             p = ref.parse(f)
             proto = PORTS.get(p.dport) or PORTS.get(p.sport)
             if p.data_len <= 0:
-                continue                                    # header-only: never protected
+                continue                                    # no data: never protected
             per_proto[proto] = per_proto.get(proto, 0) + 1
             try:
                 plain = ref.unprotect(f, KEYS, window)

@@ -50,8 +50,8 @@ ethernet → ipv4 ─(IHL 13)→ ipv4_options ─→ tcp ─→ tcp_options ─�
 ```
 
 * **IPv4.** IHL 5 is a plaintext packet, IHL 13 a protected one (the 32
-  bytes of P4ICS fields follow the base header). Any other IHL is forwarded
-  untouched.
+  bytes of P4ICS fields follow the base header). Packets with genuine IPv4
+  options are parsed too, but cannot be protected.
 * **TCP.** Options of any length are skipped. Segments without payload
   (handshakes, pure ACKs) stop here.
 * **Protocol.** The destination port, or else the source port (so that
@@ -64,22 +64,26 @@ ethernet → ipv4 ─(IHL 13)→ ipv4_options ─→ tcp ─→ tcp_options ─�
   | EtherNet/IP (CIP) | 44818 | encapsulation header | 24 B |
   | DNP3 | 20000 | link-layer header | 10 B |
 
-  A segment shorter than its protocol header plus one byte has nothing to
-  protect and is forwarded as is.
+  A segment that ends within the protocol header, or right after it, is all
+  protected data and leaves nothing in clear
+  ([WIRE_FORMAT §1](WIRE_FORMAT.md#1-which-frames-are-protected)).
 * **Payload.** Everything after the protocol header, up to the end of the
   IPv4 packet, is the protected data (L bytes). p4c limits a field to 2048
   bits, so a parser loop extracts it into a header stack of 256-byte slices
   (`P4ICS_MAX_SLICES = 255`) plus a `varbit` tail for the last bytes: any
   IPv4 packet fits.
 
-Other traffic (ARP, UDP, other TCP ports) is routed but never protected.
+Other IPv4 traffic (UDP, ICMP, other TCP ports) is routed but never protected.
+TCP fragments are dropped where protection is configured, whatever their
+port, which only the first one carries. Anything but IPv4 is dropped: the
+hosts of the testbed have static ARP entries.
 Other ICS protocols, such as BACnet/IP (UDP), Profinet or IEC 61850 MMS (TCP 102),
 are not recognised.
 
 ## 3. Ingress: tables and actions
 
 ```
-ipv4_lpm ──→ industrial payload? ──→ p4ics_local ──→ p4ics_keys ──→ ics_sec ──→ cipher | decipher | no_cipher | request_tunnel
+ipv4_lpm ──→ industrial data? ──→ p4ics_local ──→ p4ics_keys ──→ ics_sec ──→ cipher | decipher | no_cipher | request_tunnel
 ```
 
 | Table | Key | Actions | Purpose |
@@ -104,8 +108,9 @@ specific entries, for example per endpoint pair, take precedence (lower
 3. adds the 32 bytes of P4ICS fields (IHL 5 → 13) and fixes the lengths.
 
 It fails closed: a packet that cannot be protected (no key, no SPI, payload
-too large) is dropped, never forwarded in clear. An already protected packet
-is forwarded as is.
+too large, IPv4 fragment or options) is dropped, never forwarded in clear. So
+is plaintext that arrives from the port it would leave from, that is, from the
+tunnel. An already protected packet is forwarded as is.
 
 **`decipher`** (protected → plaintext):
 
@@ -129,7 +134,7 @@ that endpoint pair (on-demand tunnels, [controller](../controller/README.md)).
 |---|---|
 | 0 | protected |
 | 1 | unprotected (decrypted) |
-| 2 | rejected: tag, lengths, not protected, no key |
+| 2 | rejected: tag, lengths, not protected, no key, cannot be protected |
 | 3 | rejected: replay |
 | 4 | dropped, waiting for an on-demand tunnel |
 
@@ -189,6 +194,8 @@ What P4ICS does not cover:
   authenticated;
 * non-P4ICS hops: a router may strip the P4ICS fields, so the protected
   segment must be made of P4ICS-aware switches;
+* a switch with more than one tunnel port (`cipher`): it protects what comes in
+  from one and leaves from another;
 * keys are shared by all the switches of a deployment, one per key phase.
 
 A protected packet is up to 48 bytes larger than the original: near-MTU

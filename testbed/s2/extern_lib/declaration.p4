@@ -10,7 +10,8 @@
  *      switch uses the 32-bit words before the first zero word.
  * opts: the P4ICS IPv4 options (savedLen, spi, counter, tag). The tag also
  * covers the addresses (ipv4), ports and sequence number (tcp) and the
- * industrial header, whichever of modbus/mqtt/cip/dnp3 is valid.
+ * industrial header, whichever of modbus/mqtt/cip/dnp3 is valid (none in a
+ * headerless segment, whose bytes are all payload).
  */
 
 // Plaintext -> AES-CBC ciphertext, then tag (encrypt-then-MAC). Reads

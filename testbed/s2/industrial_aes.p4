@@ -43,6 +43,11 @@ header ipv4_t {
     ip4Addr_t dstAddr;
 }
 
+// Genuine IPv4 options (any IHL but 5 and 13).
+header ipv4_other_options_t {
+    varbit<320> options;
+}
+
 // P4ICS trailer of the IPv4 header (IHL 5 -> 13): 32 bytes of "options".
 header ipv4_options_t {
     bit<32>  savedLen;  // plaintext length; first byte 0 = IPv4 End of Option List
@@ -120,13 +125,16 @@ const bit<8> PROTO_MODBUS = 1;
 const bit<8> PROTO_MQTT = 2;
 const bit<8> PROTO_CIP = 3;
 const bit<8> PROTO_DNP3 = 4;
+const bit<8> PROTO_UNKNOWN = 255;   // may be industrial: the ports cannot be read
 
 struct p4ics_metadata_t {
     bit<8>  proto;
     bit<16> app_len;        // bytes after the TCP header
     bit<16> hdr_len;        // bytes of the industrial protocol header
-    bit<17> diff;           // app_len - hdr_len, bit 16 set if negative
-    bit<16> payload_len;    // bytes after the industrial header: what P4ICS protects
+    bit<17> diff;           // hdr_len - app_len, bit 16 set if there is data after the header
+    bit<16> payload_len;    // what P4ICS protects: the bytes after the industrial header, or
+                            // all of them in a segment that ends within it ("headerless")
+    bit<1>  unprotectable;  // PROTO_UNKNOWN, or behind IPv4 options
     bit<16> remaining;      // parser loop counter
     bit<1>  drop;
     bit<32> spi;            // this switch as a sender (p4ics_local)
@@ -157,6 +165,7 @@ struct headers {
     ethernet_t ethernet;
     ipv4_t ipv4;
     ipv4_options_t ipv4_options;
+    ipv4_other_options_t ipv4_other_options;
     tcp_t tcp;
     tcp_options_t tcp_options;
     modbus_tcp_t modbus_tcp;
@@ -179,6 +188,8 @@ parser MyParser(packet_in packet,
 
     state start {
         meta.isSec = 0;
+        meta.p4ics.proto = 0;
+        meta.p4ics.unprotectable = 0;
         meta.p4ics.payload_len = 0;
         meta.p4ics.drop = 0;
         meta.p4ics.has_key = 0;
@@ -196,32 +207,48 @@ parser MyParser(packet_in packet,
     state parse_ipv4 {
         packet.extract(hdr.ipv4);
         transition select(hdr.ipv4.ihl) {
-            5: no_parse_ipv4_options;
+            4w0 &&& 4w0xC: unreadable;  // 0..4: malformed
+            4: unreadable;
+            5: check_ipv4_protocol;
             13: parse_ipv4_options;
-            _ : accept;    // For other protocols, skip to accept
+            default: parse_ipv4_other_options;
         }
     }
 
     state parse_ipv4_options {
         packet.extract(hdr.ipv4_options);
-        transition select(hdr.ipv4.protocol) {
-            6: parse_tcp;  // Protocol 6 corresponds to TCP
-            _ : accept;    // For other protocols, skip to accept
+        transition check_ipv4_protocol;
+    }
+
+    // There is no room for the P4ICS fields next to these options. Parsed all
+    // the same: the ports tell whether the segment had to be protected.
+    state parse_ipv4_other_options {
+        packet.extract(hdr.ipv4_other_options, (bit<32>)((((bit<16>)hdr.ipv4.ihl) << 2) - 20) << 3);
+        meta.p4ics.unprotectable = 1;
+        transition check_ipv4_protocol;
+    }
+
+    state check_ipv4_protocol {
+        transition select(hdr.ipv4.protocol, hdr.ipv4.flags, hdr.ipv4.fragOffset) {
+            (6, 3w0 &&& 3w1, 0): parse_tcp;
+            (6, _, _): unreadable;          // more fragments, or not the first one
+            default: accept;                // not TCP
         }
     }
 
-    state no_parse_ipv4_options {
-        transition select(hdr.ipv4.protocol) {
-            6: parse_tcp;  // Protocol 6 corresponds to TCP
-            _ : accept;    // For other protocols, skip to accept
-        }
+    // Malformed header, or a TCP fragment: only the first one has the ports,
+    // and its data may be anything. Whether it is industrial cannot be told.
+    state unreadable {
+        meta.p4ics.proto = PROTO_UNKNOWN;
+        meta.p4ics.unprotectable = 1;
+        transition accept;
     }
 
     state parse_tcp {
         packet.extract(hdr.tcp);
         transition select(hdr.tcp.dataOffset) {
-            4w0 &&& 4w0xC: accept;     // 0..3: malformed
-            4: accept;
+            4w0 &&& 4w0xC: unreadable;  // 0..4: malformed
+            4: unreadable;
             5: parse_tcp_payload_len;
             default: parse_tcp_options;
         }
@@ -286,17 +313,32 @@ parser MyParser(packet_in packet,
         transition check_app_len;
     }
 
-    // Segments shorter than the protocol header carry no protectable data.
+    // A segment that ends within the protocol header, or right after it, is
+    // "headerless": all of its bytes are protected data. TCP is a byte stream,
+    // so any segment can be a piece of a command: none may pass in clear.
+    // Protected, such a segment is a whole number of AES blocks. With a header
+    // it never is, since 7, 2, 24 and 10 are not multiples of 16.
     state check_app_len {
-        meta.p4ics.diff = (bit<17>)meta.p4ics.app_len - (bit<17>)meta.p4ics.hdr_len;
-        transition select(meta.p4ics.diff[16:16], meta.p4ics.proto) {
-            (1, _) : accept;
-            (0, PROTO_MODBUS) : extract_modbus_tcp;
-            (0, PROTO_MQTT) : extract_mqtt_tcp;
-            (0, PROTO_CIP) : extract_cip_tcp;
-            (0, PROTO_DNP3) : extract_dnp3_tcp;
-            default : accept;
+        transition select(hdr.ipv4.ihl, meta.p4ics.app_len[3:0]) {
+            (13, 0) : headerless;
+            default : check_hdr_len;
         }
+    }
+
+    state check_hdr_len {
+        meta.p4ics.diff = (bit<17>)meta.p4ics.hdr_len - (bit<17>)meta.p4ics.app_len;
+        transition select(meta.p4ics.diff[16:16], meta.p4ics.proto) {
+            (1, PROTO_MODBUS) : extract_modbus_tcp;
+            (1, PROTO_MQTT) : extract_mqtt_tcp;
+            (1, PROTO_CIP) : extract_cip_tcp;
+            (1, PROTO_DNP3) : extract_dnp3_tcp;
+            default : headerless;
+        }
+    }
+
+    state headerless {
+        meta.p4ics.hdr_len = 0;
+        transition parse_payload;
     }
 
     state extract_modbus_tcp {
@@ -320,7 +362,7 @@ parser MyParser(packet_in packet,
     }
 
     state parse_payload {
-        meta.p4ics.payload_len = meta.p4ics.diff[15:0];
+        meta.p4ics.payload_len = meta.p4ics.app_len - meta.p4ics.hdr_len;
         meta.p4ics.remaining = meta.p4ics.payload_len;
         transition parse_slices;
     }
@@ -377,8 +419,9 @@ control MyIngress(inout headers hdr,
     register<bit<64>>(1) p4ics_tx_count;     // packets protected since the switch started
     register<bit<64>>(256) p4ics_rx_last;    // per sender (SPI & 0xff): highest counter accepted
     register<bit<64>>(256) p4ics_rx_window;  // per sender: bitmap of the 64 counters below it
-    // 0: protected, 1: unprotected, 2: rejected (tag/length/no key),
-    // 3: rejected (replay), 4: dropped waiting for an on-demand tunnel
+    // 0: protected, 1: unprotected, 2: rejected (tag/length/no key, or cannot
+    // be protected), 3: rejected (replay), 4: dropped waiting for an on-demand
+    // tunnel
     counter(5, CounterType.packets) p4ics_events;
 
     action drop() {
@@ -450,15 +493,25 @@ control MyIngress(inout headers hdr,
     // (digest) and drop; TCP retransmits once the tunnel is installed.
     action request_tunnel() {
         bit<1> is_protected = hdr.ipv4_options.isValid() ? 1w1 : 1w0;
-        digest<p4ics_tunnel_request_t>(1, {hdr.ipv4.srcAddr, hdr.ipv4.dstAddr, hdr.tcp.srcPort,
-                                           hdr.tcp.dstPort, standard_metadata.egress_spec, is_protected});
-        p4ics_events.count(4);
+        if (meta.p4ics.unprotectable == 0) {
+            digest<p4ics_tunnel_request_t>(1, {hdr.ipv4.srcAddr, hdr.ipv4.dstAddr, hdr.tcp.srcPort,
+                                               hdr.tcp.dstPort, standard_metadata.egress_spec, is_protected});
+            p4ics_events.count(4);
+        } else {
+            p4ics_events.count(2);
+        }
     }
 
-    // Plaintext -> protected. A segment that is already protected (e.g. by a
-    // host that terminates P4ICS itself) is forwarded as is.
+    // Plaintext -> protected. A segment that is already protected is forwarded
+    // as is. Plaintext that comes from the very port it would leave from,
+    // protected, was not sent by a host of this side: protecting it would give
+    // anyone on the tunnel a valid tag for any command.
     action cipher() {
-        if (!hdr.ipv4_options.isValid()) {
+        if (meta.p4ics.unprotectable == 1 ||
+            (!hdr.ipv4_options.isValid() && standard_metadata.ingress_port == standard_metadata.egress_spec)) {
+            meta.p4ics.drop = 1;
+            p4ics_events.count(2);
+        } else if (!hdr.ipv4_options.isValid()) {
             meta.isSec = 1;
             bit<64> sent;
             p4ics_tx_count.read(sent, 0);
@@ -491,7 +544,7 @@ control MyIngress(inout headers hdr,
         meta.isSec = 1;
         bit<1> verified = 0;
         bit<1> fresh = 0;
-        if (hdr.ipv4_options.isValid() && meta.p4ics.has_key == 1) {
+        if (hdr.ipv4_options.isValid() && meta.p4ics.has_key == 1 && meta.p4ics.unprotectable == 0) {
             p4ics_decipher(hdr.slices, hdr.tail, hdr.ipv4_options, hdr.ipv4, hdr.tcp,
                            hdr.modbus_tcp, hdr.mqtt_tcp, hdr.cip_tcp, hdr.dnp3_tcp, meta.p4ics.key,
                            verified);
@@ -563,32 +616,32 @@ control MyIngress(inout headers hdr,
     apply {
         if (hdr.ipv4.isValid()){
             ipv4_lpm.apply();
-            if (hdr.tcp.isValid() && meta.p4ics.payload_len != 0){
-                if (hdr.modbus_tcp.isValid() || hdr.mqtt_tcp.isValid() || hdr.cip_tcp.isValid() || hdr.dnp3_tcp.isValid()){
-                    p4ics_local.apply();
-                    if (hdr.ipv4_options.isValid()) {
-                        meta.p4ics.key_phase = hdr.ipv4_options.spi[31:31];
-                    } else {
-                        meta.p4ics.key_phase = meta.p4ics.tx_phase;
-                    }
-                    p4ics_keys.apply();
-                    switch (ics_sec.apply().action_run) {
-                        cipher: {
-                            if (standard_metadata.parser_error != error.NoError || meta.p4ics.drop == 1) {
-                                mark_to_drop(standard_metadata);
-                            }
-                        }
-                        decipher: {
-                            if (standard_metadata.parser_error != error.NoError || meta.p4ics.drop == 1) {
-                                mark_to_drop(standard_metadata);
-                            }
-                        }
-                        request_tunnel: {
+            if (meta.p4ics.proto != 0) {
+                p4ics_local.apply();
+                if (hdr.ipv4_options.isValid()) {
+                    meta.p4ics.key_phase = hdr.ipv4_options.spi[31:31];
+                } else {
+                    meta.p4ics.key_phase = meta.p4ics.tx_phase;
+                }
+                p4ics_keys.apply();
+                switch (ics_sec.apply().action_run) {
+                    cipher: {
+                        if (standard_metadata.parser_error != error.NoError || meta.p4ics.drop == 1) {
                             mark_to_drop(standard_metadata);
                         }
                     }
+                    decipher: {
+                        if (standard_metadata.parser_error != error.NoError || meta.p4ics.drop == 1) {
+                            mark_to_drop(standard_metadata);
+                        }
+                    }
+                    request_tunnel: {
+                        mark_to_drop(standard_metadata);
+                    }
                 }
             }
+        } else {
+            mark_to_drop(standard_metadata);    // only IPv4 is routed
         }
     }
 }
@@ -644,7 +697,7 @@ control MyEgress(inout headers hdr,
 control MyComputeChecksum(inout headers hdr, inout metadata meta) {
      apply {
         update_checksum(
-            hdr.ipv4.isValid() && !hdr.ipv4_options.isValid(),
+            hdr.ipv4.isValid() && !hdr.ipv4_options.isValid() && !hdr.ipv4_other_options.isValid(),
             { hdr.ipv4.version,
               hdr.ipv4.ihl,
               hdr.ipv4.diffserv,
@@ -678,6 +731,22 @@ control MyComputeChecksum(inout headers hdr, inout metadata meta) {
               hdr.ipv4_options.tag },
             hdr.ipv4.hdrChecksum,
             HashAlgorithm.csum16);
+        update_checksum(
+            hdr.ipv4.isValid() && hdr.ipv4_other_options.isValid(),
+            { hdr.ipv4.version,
+              hdr.ipv4.ihl,
+              hdr.ipv4.diffserv,
+              hdr.ipv4.totalLen,
+              hdr.ipv4.identification,
+              hdr.ipv4.flags,
+              hdr.ipv4.fragOffset,
+              hdr.ipv4.ttl,
+              hdr.ipv4.protocol,
+              hdr.ipv4.srcAddr,
+              hdr.ipv4.dstAddr,
+              hdr.ipv4_other_options.options },
+            hdr.ipv4.hdrChecksum,
+            HashAlgorithm.csum16);
     }
 }
 
@@ -690,6 +759,7 @@ control MyDeparser(packet_out packet, in headers hdr) {
         packet.emit(hdr.ethernet);
         packet.emit(hdr.ipv4);
         packet.emit(hdr.ipv4_options);
+        packet.emit(hdr.ipv4_other_options);
         packet.emit(hdr.tcp);
         packet.emit(hdr.tcp_options);
         packet.emit(hdr.modbus_tcp);

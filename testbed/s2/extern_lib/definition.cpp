@@ -14,7 +14,7 @@
  *   IV      = AES(enc_key, spi || 0^4 || counter)
  *   ct      = AES-CBC(enc_key, IV, plaintext || 1..16 zero bytes)
  *   aad     = "P4ICS-v2" || spi || counter || L || IPv4 src, dst
- *             || TCP ports, seq || industrial header
+ *             || TCP ports, seq || industrial header (none if headerless)
  *   tag     = HMAC-SHA256(mac_key, aad || ct)[0:16]        (encrypt-then-MAC)
  * savedLen = L, spi, counter and tag travel in the IPv4 options.
  */

@@ -44,6 +44,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: switch vs reference, 4 protocols, tampering, replays
         run: tests/bmv2/run_interop.sh
+      - name: commands without the key against a server behind the switch
+        run: tests/bmv2/run_attacks.sh
 
   protocols:
     runs-on: ubuntu-24.04

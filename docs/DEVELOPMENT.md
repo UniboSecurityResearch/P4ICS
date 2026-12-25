@@ -45,13 +45,15 @@ clear. To add one:
 
 1. **Parser.** A header type with the protocol's fixed header, a `PROTO_*`
    constant, its port in `check_dst_port_tcp` and `check_src_port_tcp`, and a
-   `proto_*`/`extract_*` state pair setting `hdr_len`.
+   `proto_*`/`extract_*` state pair setting `hdr_len`, plus its line in
+   `check_hdr_len`. The header length must not be a multiple of 16: that is how
+   a receiver recognises headerless segments
+   ([WIRE_FORMAT §1](WIRE_FORMAT.md#1-which-frames-are-protected)).
 2. **Externs.** Pass the new header to `p4ics_cipher` and `p4ics_decipher`
    (`declaration.p4`, the two calls in `industrial_aes.p4`, and
    `definition.cpp`: the extern signatures and `industrial_header()`), so that
    the tag binds it.
-3. **Deparser and ingress.** Emit the header, and add it to the
-   `isValid()` test in front of `ics_sec`.
+3. **Deparser.** Emit the header.
 4. **Reference and tests.** Add the port and header length to `PROTOCOLS` in
    `tests/reference/p4ics_ref.py`. The interop test then covers the new
    protocol.
@@ -73,6 +75,7 @@ locally with Docker. The commands come from the repository root:
 | `testbed/sync_switches.sh --check` | s1 and s2 run the same program |
 | `tests/testbed/run_startup.sh` | switch start-up and shutdown scripts: keys, modes, rotation |
 | `tests/bmv2/run_interop.sh` | the switch against the reference: all protocols and lengths, tampering, replays, key phases, on-demand entries |
+| `tests/bmv2/run_attacks.sh` | commands without the key against a TCP server behind the switch: short segments, fragments, IPv4 options, through the other switch |
 | `tests/protocols/run_protocols.sh` | pymodbus, DNP3 and cpppo through two switches (build `loriringhio97/dnp3` first) |
 | `cd controller && go test ./...` | controller units, and the GUI against an in-memory P4Runtime switch |
 | `tests/controller/run_controller.sh` | the controller with two `simple_switch_grpc`: traffic, rekeying, restarts, on-demand tunnels, two controllers, web GUI |

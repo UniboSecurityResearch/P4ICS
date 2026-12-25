@@ -7,16 +7,20 @@ MQTT, EtherNet/IP and DNP3 and payloads from 1 byte to ~60 KB:
   A. plaintext  --(port 1 -> 2, `cipher`)-->   must equal ref.protect()
   B. ref.protect() --(port 2 -> 1, `decipher`)--> must equal the plaintext
 
-then the security behaviour of `decipher`: anything that does not
-authenticate, and every replay, is dropped and counted. Run via
-run_interop.sh (needs NET_ADMIN, uses the loriringhio97/p4 image).
+and the same for segments that end within the protocol header. Then the
+security behaviour: anything that does not authenticate, every replay and
+what cannot be protected is dropped and counted (attacks.py does the same
+against a real server). Run via run_interop.sh (needs NET_ADMIN, uses the
+loriringhio97/p4 image).
 """
 
 import argparse
 import os
 import random
+import socket
 import struct
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "reference"))
@@ -88,6 +92,31 @@ def to_client(proto, data, seq, dport, options=None):
     return ref.build_ics_frame(proto, data, src="200.1.1.7", dst="195.11.14.5", sport=port,
                                dport=dport, seq=seq, options=options,
                                src_mac="00:00:0a:00:01:02", dst_mac="00:00:00:00:00:04")
+
+
+def fix_ip(frame):
+    out = bytearray(frame)
+    out[24:26] = b"\0\0"
+    out[24:26] = struct.pack("!H", ref.ipv4_checksum(bytes(out[14:14 + 4 * (out[14] & 15)])))
+    return bytes(out)
+
+
+def with_ip_options(frame, options):
+    """The same packet with genuine IPv4 options."""
+    out = bytearray(frame[:34] + options + frame[34:])
+    out[14] = 0x40 | (5 + len(options) // 4)
+    struct.pack_into("!H", out, 16, len(out) - 14)
+    return fix_ip(out)
+
+
+def fragments(frame, first):
+    """The packet in two IPv4 fragments, `first` bytes (a multiple of 8) after
+    the IPv4 header in the first one."""
+    ip, body, out = bytearray(frame[14:34]), frame[34:], []
+    for off, part, more in ((0, body[:first], 1), (first, body[first:], 0)):
+        struct.pack_into("!HHH", ip, 2, 20 + len(part), 0x4242, more << 13 | off // 8)
+        out.append(fix_ip(frame[:14] + bytes(ip) + part))
+    return out
 
 
 class Bench:
@@ -168,9 +197,19 @@ def main():
                 bench.round_trip(keys, "%s tcp-options=%s" % (proto, oname),
                                  to_server(proto, data, seq, 40000, opts),
                                  to_client(proto, data, seq, 40001, opts))
+            # Pieces of a header, up to a message that is only a header (MQTT
+            # PINGREQ, EtherNet/IP ListIdentity, DNP3 link status).
+            port, hdr_len = next((port, n) for port, (name, n) in ref.PROTOCOLS.items() if name == proto)
+            for n in range(1, hdr_len + 1):
+                data, seq = rand(n), rnd.randrange(1 << 32)
+                bench.round_trip(keys, "%s headerless, %d bytes" % (proto, n),
+                                 ref.build_frame(data, seq=seq, dport=port),
+                                 ref.build_frame(data, src="200.1.1.7", dst="195.11.14.5", sport=port, dport=40002,
+                                                 seq=seq))
             print("%s: done" % proto)
 
         security_checks(sw, p1, p2, check, keys, bench, rand)
+        measurement_checks(sw, p1, p2, check, bench, rand)
         rekey_checks(sw, p1, p2, check, keys, bench, rand)
         on_demand_checks(sw, p1, p2, check, keys, bench, rand)
     finally:
@@ -200,6 +239,12 @@ def security_checks(sw, p1, p2, check, keys, bench, rand):
     check("decipher drops another key",
           through(p2, p1, ref.protect(plain, wrong, PEER_SPI, bench.peer.counter + 50), 1.0) is None)
     check("decipher drops unprotected payload", through(p2, p1, plain, 1.0) is None)
+    unprotected = 0
+    for port, (proto, hdr_len) in ref.PROTOCOLS.items():
+        for n in (1, hdr_len):
+            unprotected += 1
+            short = ref.build_frame(rand(n), src="200.1.1.7", dst="195.11.14.5", sport=port, dport=40002)
+            check("decipher drops %d unprotected bytes of %s" % (n, proto), through(p2, p1, short, 0.5) is None)
 
     # Anti-replay: the untampered frame is accepted once.
     check("decipher accepts the genuine frame", through(p2, p1, bytes(prot)) is not None)
@@ -223,7 +268,42 @@ def security_checks(sw, p1, p2, check, keys, bench, rand):
     after = [sw.counter_read(EVENTS, i) for i in range(4)]
     rejected_tag, replays = after[2] - before[2], after[3] - before[3]
     check("p4ics_events: %d tag/length rejections, %d replays" % (rejected_tag, replays),
-          rejected_tag == len(tampered) + 2 and replays == 4)
+          rejected_tag == len(tampered) + 2 + unprotected and replays == 4)
+
+    # What P4ICS cannot protect does not get through a protected port, in
+    # either direction, not even as an already protected frame.
+    before = sw.counter_read(EVENTS, 2)
+    nop, sent = b"\x01\x01\x01\x00", 0
+    for way, src, dst, frame in (("cipher", p1, p2, to_server("modbus", rand(20), 7, 40003)),
+                                 ("decipher", p2, p1, plain)):
+        shapes = {"IPv4 options": [with_ip_options(frame, nop)],
+                  "40 bytes of IPv4 options": [with_ip_options(frame, nop * 10)],
+                  "fragments": fragments(frame, 24), "fragments split in the TCP header": fragments(frame, 8)}
+        for name, frames in shapes.items():
+            sent += len(frames)
+            out = []
+            for f in frames:
+                dst.drain()
+                src.send(f)
+            time.sleep(0.3)
+            while (f := dst.recv(0)) is not None:
+                out.append(f)
+            check("%s drops %s" % (way, name), not out)
+    for name, off, value in (("IHL 4", 14, 0x44), ("TCP data offset 4", 46, 0x40)):
+        bad = bytearray(plain)
+        bad[off] = value
+        sent += 1
+        p1.drain()
+        p2.send(fix_ip(bad))
+        check("decipher drops a segment with %s" % name, p1.recv(0.3) is None)
+    check("... and counts it", sw.counter_read(EVENTS, 2) - before == sent)
+
+    # The switch protects what its own side sends, not what comes from the tunnel.
+    counter_before = sw.register_read("MyIngress.p4ics_tx_count", 0)
+    up = to_server("modbus", rand(20), 7, 40003)
+    check("cipher drops plaintext that comes from the tunnel", through(p2, p2, up, 0.5) is None)
+    check("... counts it, and protects nothing", sw.counter_read(EVENTS, 2) - before == sent + 1 and
+          sw.register_read("MyIngress.p4ics_tx_count", 0) == counter_before)
 
     # Pass-through and fail-closed cases on the cipher side.
     counter_before = sw.register_read("MyIngress.p4ics_tx_count", 0)
@@ -232,16 +312,34 @@ def security_checks(sw, p1, p2, check, keys, bench, rand):
     out = through(p1, p2, already)
     check("cipher forwards an already protected frame",
           out is not None and ref.normalize(out) == ref.normalize(already))
-    for name, frame in (("header-only", ref.build_ics_frame("mqtt", b"", dport=1883)),
-                        ("shorter than header", ref.build_frame(b"\x00\x01\x00", dport=502))):
-        out = through(p1, p2, frame)
-        check("cipher forwards %s segment" % name,
-              out is not None and ref.normalize(out) == ref.normalize(frame))
+    web = ref.build_frame(rand(50), dport=8080)
+    udp = bytearray(fragments(web, 24)[1])
+    udp[23] = 17
+    for name, frame in (("a segment without data", ref.build_frame(b"", dport=502)),
+                        ("another port", web), ("another port, IPv4 options", with_ip_options(web, nop)),
+                        ("another port, 40 bytes of IPv4 options", with_ip_options(web, nop * 10)),
+                        ("a UDP fragment", fix_ip(udp))):
+        for way, src, dst, there in (("cipher", p1, p2, "200.1.1.7"), ("decipher", p2, p1, "195.11.14.5")):
+            f = fix_ip(frame[:30] + socket.inet_aton(there) + frame[34:])
+            dst.drain()
+            src.send(f)
+            out = dst.recv(3.0)
+            check("%s forwards %s" % (way, name), out is not None and out[34:] == f[34:] and
+                  len(out) == len(f) and ref.ones_sum(out[14:14 + 4 * (out[14] & 15)]) == 0xFFFF, out, f)
     check("pass-through does not consume counters",
           sw.register_read("MyIngress.p4ics_tx_count", 0) == counter_before)
     sw.set_local(0, 0, 1 << 40)
     check("cipher drops when no SPI is configured", through(p1, p2, up, 1.0) is None)
     bench.set_epoch(6000 << 32)
+
+
+def measurement_checks(sw, p1, p2, check, bench, rand):
+    """The measurement arrays (100 000 entries) are full: traffic goes on."""
+    sw.cli("register_write MyEgress.last_saved_index 0 99999\n")
+    for i in range(3):
+        up = to_server("modbus", rand(20), 7 + i, 40004)
+        check("traffic with full measurement arrays, packet %d" % (i + 1), through(p1, p2, up) is not None)
+        bench.tx_counter += 1
 
 
 def rekey_checks(sw, p1, p2, check, keys, bench, rand):
@@ -284,6 +382,8 @@ def on_demand_checks(sw, p1, p2, check, keys, bench, rand):
     before = events()
     check("on demand: flow without a tunnel is dropped", through(p1, p2, up, 1.0) is None)
     check("on demand: ... and reported (p4ics_events[4])", events() == before + 1)
+    check("on demand: a fragment is dropped, not reported",
+          through(p1, p2, fragments(up, 24)[0], 1.0) is None and events() == before + 1)
     sw.cli("table_add ics_sec cipher 2&&&0x1ff 195.11.14.5&&&255.255.255.255 "
            "200.1.1.7&&&255.255.255.255 => 10\n")
     out = through(p1, p2, up)

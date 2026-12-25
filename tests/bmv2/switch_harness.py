@@ -117,6 +117,15 @@ class Port:
         while select.select([self.sock], [], [], 0)[0]:
             self.sock.recv(65535)
 
+    def recv(self, timeout):
+        """The next incoming IPv4 frame, whatever it carries, or None."""
+        deadline = time.time() + timeout
+        while select.select([self.sock], [], [], max(0, deadline - time.time()))[0]:
+            frame, addr = self.sock.recvfrom(65535)
+            if addr[2] != socket.PACKET_OUTGOING and frame[12:14] == b"\x08\x00":
+                return frame
+        return None
+
     def recv_ics(self, timeout=3.0, ports=(502, 1883, 44818, 20000)):
         """Return the next incoming IPv4/TCP frame to/from an industrial port, or None."""
         deadline = time.time() + timeout

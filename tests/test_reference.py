@@ -159,11 +159,28 @@ class WireFormat(unittest.TestCase):
         with self.assertRaises(ref.P4icsReplayError):
             ref.unprotect(prot, self.keys, w)
 
-    def test_header_only_is_not_protected(self):
-        f = ref.build_ics_frame("mqtt", b"")
-        self.assertFalse(ref.parse(f).protectable)
-        with self.assertRaises(ref.P4icsError):
-            ref.protect(f, self.keys, SPI, COUNTER)
+    def test_headerless_segments(self):
+        """A segment that ends within the header, or right after it, is all data."""
+        for port, (proto, hdr_len) in ref.PROTOCOLS.items():
+            for n in range(1, hdr_len + 1):
+                f = ref.build_frame(bytes(range(1, n + 1)), dport=port)
+                p = ref.parse(f)
+                self.assertEqual((p.protectable, p.headerless, p.data_len), (True, True, n))
+                prot = ref.protect(f, self.keys, SPI, COUNTER)
+                q = ref.parse(prot)
+                self.assertEqual((q.headerless, q.payload_len), (True, ref.crypt_len(n)))
+                self.assertEqual(ref.unprotect(prot, self.keys), f)
+            for n in (1, 15, 16, 17, 300):                  # never mistaken for one with a header
+                prot = ref.protect(ref.build_ics_frame(proto, bytes(n)), self.keys, SPI, COUNTER)
+                self.assertFalse(ref.parse(prot).headerless)
+
+    def test_nothing_to_protect(self):
+        fragment = bytearray(ref.build_modbus_frame(bytes(9)))
+        fragment[14 + 6] = 0x20                             # more fragments
+        for f in (ref.build_frame(b"", dport=502), ref.build_frame(bytes(9), dport=80), bytes(fragment)):
+            self.assertFalse(ref.parse(f).protectable)
+            with self.assertRaises(ref.P4icsError):
+                ref.protect(f, self.keys, SPI, COUNTER)
 
     def test_crypt_len_always_pads(self):
         self.assertEqual(ref.crypt_len(15), 16)

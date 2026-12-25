@@ -37,10 +37,6 @@ MBAP_LEN = 7
 SLICE_LEN = 256                 # payload_slice_t
 MAX_SLICES = 255                # P4ICS_MAX_SLICES in industrial_aes.p4
 
-# The eBPF host datapath (Modbus only) keeps the ciphertext in 256 bytes.
-HOST_MAX_CIPHER = 256
-HOST_MAX_PLAIN = HOST_MAX_CIPHER - 1
-
 LABEL = b"P4ICS-v2"             # HKDF salt and first bytes of the MAC input
 ENC_INFO = b"P4ICS-v2 enc"
 MAC_INFO = b"P4ICS-v2 mac"
@@ -318,15 +314,24 @@ class Parsed:
         if self.l7 > self.end:
             raise P4icsError("truncated TCP header")
         self.payload_len = self.end - self.l7
+        self.fragment = bool(struct.unpack_from("!H", frame, ip + 6)[0] & 0x3FFF)
         self.proto, self.hdr_len = (PROTOCOLS.get(self.dport) or PROTOCOLS.get(self.sport)
                                     or (None, 0))
+        # Headerless: the segment ends within the protocol header, or right
+        # after it, and all of its bytes are data. Protected, it is a whole
+        # number of AES blocks, which no header length allows otherwise.
+        self.headerless = self.payload_len <= self.hdr_len or (
+            self.ihl == IPV4_IHL_PROTECTED and self.payload_len % AES_BLOCK == 0)
+        if self.headerless:
+            self.hdr_len = 0
         self.data_off = self.l7 + self.hdr_len
         self.data_len = self.payload_len - self.hdr_len
 
     @property
     def protectable(self):
-        """What the switch hands to ics_sec: an industrial header plus >= 1 byte."""
-        return self.proto is not None and self.data_len > 0
+        """Data of an industrial protocol, in a packet with room for the P4ICS fields."""
+        return (self.proto is not None and self.data_len > 0 and not self.fragment and
+                self.ihl in (IPV4_IHL_PLAIN, IPV4_IHL_PROTECTED))
 
 
 def parse(frame):
@@ -401,21 +406,21 @@ def mac_context(frame, p, spi, counter, plain_len):
     return (LABEL + struct.pack("!IQI", spi, counter, plain_len) +
             bytes(frame[ip + 12:ip + 20]) +                 # IPv4 source, destination
             bytes(frame[p.l4:p.l4 + 8]) +                   # TCP ports, sequence number
-            bytes(frame[p.l7:p.data_off]))                  # industrial header, in clear
+            bytes(frame[p.l7:p.data_off]))                  # industrial header, in clear (if any)
 
 
 def protect(frame, keys, spi, counter):
     """Plaintext frame -> P4ICS protected frame (switch `cipher`).
 
-    Everything after the industrial protocol header (L bytes) is protected;
-    savedLen = L. spi/counter identify the sender and the packet. The IPv4
+    Everything after the industrial protocol header (L bytes) is protected,
+    or every byte of a headerless segment; savedLen = L. spi/counter identify the sender and the packet. The IPv4
     checksum covers the whole 52-byte header.
     """
     p = parse(frame)
     if p.ihl != IPV4_IHL_PLAIN:
         raise P4icsError("plaintext frame must have IHL 5")
     if not p.protectable:
-        raise P4icsError("no industrial payload to protect")
+        raise P4icsError("no industrial data to protect, or a fragment")
     data = bytes(frame[p.data_off:p.end])
     plain, clen = len(data), crypt_len(len(data))
     ct = cbc_encrypt(keys.expanded, keys.iv(spi, counter), data + b"\x00" * (clen - plain))
