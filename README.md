@@ -93,7 +93,8 @@ covers the other protocols, the clients' options, keys and measurements.
 * **v2.2.0**: security fix. In earlier versions, commands could get past the
   switches without the key
   ([details](docs/WIRE_FORMAT.md#8-changes-from-previous-versions)). Update
-  all the switches of a deployment together.
+  all the switches of a deployment together
+  ([Zenodo](https://doi.org/10.5281/zenodo.25632056)).
 
 The DOI badge at the top always points to the latest version.
 
